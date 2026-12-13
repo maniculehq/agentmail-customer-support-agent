@@ -1,10 +1,16 @@
-// Only publish answers that are safe for every customer.
+import { readFileSync } from "node:fs";
+import { z } from "zod";
+
+// Only publish answers safe for every customer.
+const [, question, text] = z
+  .tuple([z.literal("# Report export"), z.string().startsWith("## "), z.string().min(1)])
+  .parse(
+    readFileSync(new URL("./docs/export.md", import.meta.url), "utf8")
+      .trim()
+      .split(/\r?\n\r?\n/),
+  );
 const helpCenter = [
-  {
-    question: "how do i export a report?",
-    answer: "Open Reports, choose the report, then select Export → CSV.",
-    source: "Help center · Exporting reports",
-  },
+  { question: question.slice(3).toLowerCase(), answer: text, source: "docs/export.md" },
 ];
 
 const resolvedTickets = [

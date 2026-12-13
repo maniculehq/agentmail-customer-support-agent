@@ -50,7 +50,7 @@ export const messageSchema = z.object({
   headers: z.record(z.string(), z.string()).optional(),
   subject: z.string().default(""),
   extractedText: z.string().default(""),
-  attachments: z.array(z.unknown()).default([]),
+  attachments: z.array(z.object({ attachmentId: id })).default([]),
   authenticationResults: z.object({ dmarc: z.string().optional() }).optional(),
 });
 

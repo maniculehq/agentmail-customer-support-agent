@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { inbox, mailbox, received, reviewer, secret, signed } from "./fixture";
 import { support } from "./queue";
 
 const cleanup: (() => void)[] = [];
-afterEach(() => {
+afterAll(() => {
   for (const close of cleanup.splice(0)) close();
 });
 
@@ -115,6 +115,15 @@ test("expired send intent requires reconciliation", async () => {
   const s = setup();
   await s.deliver(signed(received("one")));
   await s.agent.tick();
+  const send = s.mail.reply;
+  s.mail.reply = async () => {
+    throw Error("ambiguous");
+  };
+  await s.agent.tick();
+  s.mail.reply = send;
+  expect(s.db.query("SELECT 1 AS recorded FROM jobs WHERE intent IS NOT NULL").get()).toEqual({
+    recorded: 1,
+  });
   s.db.run("UPDATE jobs SET started=1 WHERE step='reply'");
   s.restart();
   await s.drain();
@@ -128,7 +137,15 @@ test("missing draft after ambiguous create never triggers another create", async
   await s.deliver(signed(received("one")));
   await s.agent.tick();
   await s.agent.tick();
-  s.db.run("UPDATE jobs SET started=1 WHERE step='draft'");
+  const create = s.mail.draft;
+  s.mail.draft = async () => {
+    throw Error("ambiguous");
+  };
+  await s.agent.tick();
+  s.mail.draft = create;
+  expect(s.db.query("SELECT 1 AS recorded FROM jobs WHERE intent IS NOT NULL").get()).toEqual({
+    recorded: 1,
+  });
   s.restart();
   await s.drain();
   expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "manual" });
@@ -250,3 +267,39 @@ for (const event of [
     expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "manual" });
   });
 }
+
+test("changed send content after a lost acknowledgment cannot reuse the key", async () => {
+  const s = setup();
+  await s.deliver(signed(received("one")));
+  await s.agent.tick();
+  const accepted = s.mail.reply;
+  s.mail.reply = async (...args) => {
+    await accepted(...args);
+    throw Error("ack lost");
+  };
+  await s.agent.tick();
+  expect(s.effects.size).toBe(1);
+  s.db.run("UPDATE jobs SET intent='changed' WHERE step='reply'");
+  s.restart();
+  await s.drain();
+  expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "manual" });
+  expect(s.attempts).toHaveLength(1);
+});
+
+test("reviewer complaint prevents forwarding after draft creation", async () => {
+  const s = setup();
+  s.message.extractedText = "Refund?";
+  await s.deliver(signed(received("one")));
+  for (let i = 0; i < 3; i++) await s.agent.tick();
+  expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "notify" });
+  const event = {
+    type: "event",
+    event_id: "complaint",
+    event_type: "message.complained",
+    complaint: { ...ids, recipients: [reviewer] },
+  };
+  expect((await s.deliver(signed(event))).status).toBe(204);
+  await s.drain();
+  expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "manual" });
+  expect(s.attempts.map((k) => k.split("-")[0])).toEqual(["label", "draft"]);
+});

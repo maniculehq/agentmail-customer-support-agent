@@ -71,9 +71,9 @@ export function mailbox() {
       effects.set(key, `Unsent draft for ${to} on ${mid} · ${text}`);
     },
     hasDraft: async (_, key) => effects.has(key),
-    notify: async (to, text, key) => {
+    notify: async (mid, to, text, key) => {
       attempts.push(key);
-      effects.set(key, `Notify ${to} · ${text}`);
+      effects.set(key, `Forward ${mid} to ${to} · ${text}`);
     },
   };
   return { effects, attempts, owned, message, mail };
