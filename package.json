@@ -1,0 +1,19 @@
+{
+  "name": "agentmail-customer-support-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "bun demo.ts",
+    "start": "bun live.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "agentmail": "0.5.58",
+    "svix": "2.11.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}
