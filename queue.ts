@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { z } from "zod";
-import { answer } from "./answers";
+import { answer, helpCenter, type Entry } from "./answers";
 import { eventSchema, messageSchema, review, sender, type Event } from "./events";
 
 const jobSchema = z.object({
@@ -12,12 +12,12 @@ const jobSchema = z.object({
   started: z.number().nullable(),
   body: z.string().nullable(),
   customer: z.string().nullable(),
+  topic: z.string(),
   replies: z.number(),
   human: z.number(),
   cutoff: z.number(),
   failures: z.number(),
   advice: z.enum(["waiting", "reply", "escalate"]).nullable(),
-  proposal: z.string().nullable(),
 });
 export interface Mail {
   get(message: string): Promise<unknown>;
@@ -26,7 +26,9 @@ export interface Mail {
   label(thread: string): Promise<unknown>;
   hasDraft(message: string, key: string): Promise<boolean>;
   draft(message: string, to: string, text: string, key: string): Promise<unknown>;
-  research?(message: z.infer<typeof messageSchema>): Promise<string[]>;
+  files?(message: z.infer<typeof messageSchema>): Promise<string[]>;
+  history?(query: string, current: string): Promise<Entry[]>;
+  clear?(thread: string): Promise<boolean>;
   notify(mid: string, to: string, text: string, key: string): Promise<unknown>;
 }
 
@@ -38,10 +40,12 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
     CREATE TABLE IF NOT EXISTS config(singleton INTEGER PRIMARY KEY, inbox TEXT, reviewer TEXT);
     CREATE TABLE IF NOT EXISTS blocked(address TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS tickets(thread TEXT PRIMARY KEY, customer TEXT,
-      replies INTEGER DEFAULT 0, human INTEGER DEFAULT 0, cutoff INTEGER DEFAULT 0);
+      replies INTEGER DEFAULT 0, human INTEGER DEFAULT 0, cutoff INTEGER DEFAULT 0,topic TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, thread TEXT, payload TEXT,
       step TEXT DEFAULT 'queued', started INTEGER, body TEXT, due INTEGER DEFAULT 0, failures INTEGER DEFAULT 0, held_step TEXT, notes TEXT, advice TEXT, proposal TEXT, intent TEXT);
   `);
+  if (!db.query("SELECT 1 FROM pragma_table_info('tickets') WHERE name='topic'").get())
+    db.exec("ALTER TABLE tickets ADD COLUMN topic TEXT DEFAULT ''");
   for (const column of ["notes", "advice", "proposal", "intent"]) {
     if (!db.query("SELECT 1 FROM pragma_table_info('jobs') WHERE name=?").get(column))
       db.exec(`ALTER TABLE jobs ADD COLUMN ${column} TEXT`);
@@ -85,7 +89,7 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
     const row = db
       .query(
         `
-      SELECT j.*, t.customer, t.replies, t.human, t.cutoff FROM jobs j JOIN tickets t USING(thread)
+      SELECT j.*, t.customer, t.topic,t.replies, t.human, t.cutoff FROM jobs j JOIN tickets t USING(thread)
       WHERE j.rowid IN (SELECT min(rowid) FROM jobs
         WHERE step NOT IN ('done','skipped','manual') GROUP BY thread)
       AND due <= ? ORDER BY j.rowid LIMIT 1
@@ -102,12 +106,12 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
       intent,
       body,
       customer,
+      topic,
       replies,
       human,
       cutoff,
       failures,
       advice,
-      proposal,
     } = jobSchema.parse(row);
     const event = eventSchema.parse(JSON.parse(payload));
     if (event.event_type !== "message.received") throw Error("Invalid queued event");
@@ -140,7 +144,13 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
       const live = messageSchema.parse(await mail.get(mid));
       const labels = await mail.labels(thread);
       const owned = labels.includes(review);
-      if (owned && (step === "queued" || step === "reply")) return hold();
+      if (owned && step === "queued") {
+        return db.transaction(() => {
+          db.run("UPDATE tickets SET human=2 WHERE thread=?", [thread]);
+          return advance("skipped");
+        })();
+      }
+      if (owned && step === "reply") return hold();
       if (!owned && (step === "draft" || step === "notify")) return hold();
 
       const to = sender(message, live);
@@ -153,39 +163,64 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
       ) {
         return step === "queued" ? advance("skipped") : hold();
       }
-      if (step === "queued") {
-        const match = !live.attachments.length && answer(live.subject, live.extractedText);
-        // Research can supply private reviewer context, never automatic reply text.
-        const notes =
-          !match && mail.research ? await mail.research(live).catch(() => ["Lookup failed"]) : [];
-
-        return db.transaction(() => {
-          db.run("UPDATE tickets SET customer=? WHERE thread=?", [to, thread]);
-          if (
-            match &&
-            replies < 2 &&
-            (advice === null || (advice === "reply" && proposal === match.answer))
-          ) {
-            db.run("UPDATE tickets SET replies=replies+1 WHERE thread=?", [thread]);
-            return advance("reply", match.answer);
+      let nextTopic = "";
+      if (step === "queued" || step === "reply") {
+        let match: Entry | undefined;
+        try {
+          const files = live.attachments.length ? await mail.files?.(live) : [];
+          if (files?.length === live.attachments.length) {
+            const prompt =
+              files.length &&
+              /^(please )?(see )?(the )?(attached|attachment)( file)?[.!]?$/i.test(
+                live.extractedText.trim(),
+              )
+                ? ""
+                : live.extractedText;
+            const question = [prompt, ...files].join(" ").trim();
+            const pages = helpCenter();
+            match = answer(live.subject, question, pages, topic);
+            if (!match && mail.history) {
+              const past = await mail.history(
+                question.replace(/\b(it|them|that)\b/gi, topic || "$1"),
+                thread,
+              );
+              match = answer(live.subject, question, [...pages, ...past], topic);
+            }
           }
-          db.run("UPDATE tickets SET human=1 WHERE thread=?", [thread]);
-          db.run("UPDATE jobs SET notes=coalesce(notes,?) WHERE id=?", [JSON.stringify(notes), id]);
-          return advance(
-            "label",
-            proposal ||
-              (match
-                ? match.answer
-                : "Thanks for reaching out. Can you share which step you were on and what you expected to happen?"),
-          );
-        })();
+        } catch {
+          // Missing evidence must never turn into permission to send.
+        }
+        if (step === "queued") {
+          return db.transaction(() => {
+            db.run("UPDATE tickets SET customer=? WHERE thread=?", [to, thread]);
+            if (match && replies < 2 && (advice === null || advice === "reply")) {
+              db.run("UPDATE tickets SET replies=replies+1 WHERE thread=?", [thread]);
+              return advance("reply", match.answer);
+            }
+            db.run("UPDATE tickets SET human=1 WHERE thread=?", [thread]);
+            return advance(
+              "label",
+              match?.answer ??
+                "Thanks for reaching out. Could you tell us which step you tried and what happened?",
+            );
+          })();
+        }
+        // Re-fetch the audience and ownership after asynchronous evidence reads.
+        const fresh = messageSchema.parse(await mail.get(mid));
+        if (
+          !match ||
+          match.answer !== body ||
+          sender(message, fresh) !== to ||
+          fresh.extractedText !== live.extractedText ||
+          fresh.subject !== live.subject ||
+          JSON.stringify(fresh.attachments) !== JSON.stringify(live.attachments) ||
+          (await mail.labels(thread)).includes(review) ||
+          db.query("SELECT 1 FROM blocked WHERE address=?").get(to.toLowerCase())
+        )
+          return hold();
+        nextTopic = match.topic;
       }
       if (!body || !customer || customer !== to) return hold();
-      if (
-        step === "reply" &&
-        (live.attachments.length || answer(live.subject, live.extractedText)?.answer !== body)
-      )
-        return hold();
       if (step === "notify" && db.query("SELECT 1 FROM blocked WHERE address=?").get(reviewer))
         return hold();
 
@@ -214,7 +249,10 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
       switch (step) {
         case "reply":
           await mail.reply(mid, to, body, key);
-          return advance("done");
+          return db.transaction(() => {
+            db.run("UPDATE tickets SET topic=? WHERE thread=?", [nextTopic, thread]);
+            return advance("done");
+          })();
         case "label":
           await mail.label(thread);
           return advance("draft");
@@ -223,7 +261,11 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
           return advance("notify");
         case "notify":
           await mail.notify(mid, reviewer, notice, key);
-          return advance("done");
+          return db.transaction(() => {
+            // Only a fully acknowledged handoff can be released automatically.
+            db.run("UPDATE tickets SET human=2 WHERE thread=?", [thread]);
+            return advance("done");
+          })();
       }
     } catch {
       if (failures >= 9) return hold();
@@ -235,9 +277,28 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
     }
   }
 
-  // Offline operator action only, after accounting for every outstanding effect.
-  async function resume(thread: string) {
-    if (busy || (await mail.labels(thread)).includes(review)) throw Error("Still under review");
+  // Observe a completed human handoff between turns. Never replay its backlog.
+  async function releaseReviewed() {
+    if (busy || !mail.clear) return;
+    for (const row of db.query("SELECT thread FROM tickets WHERE human=2").all()) {
+      const { thread } = z.object({ thread: z.string() }).parse(row);
+      try {
+        await resume(thread, true);
+      } catch {
+        console.warn("Could not verify release");
+      }
+    }
+  }
+  // Offline operator override for ambiguous outcomes after manual reconciliation.
+  async function resume(thread: string, automatic = false) {
+    if (
+      busy ||
+      (await mail.labels(thread)).includes(review) ||
+      (mail.clear && !(await mail.clear(thread)))
+    ) {
+      if (automatic) return;
+      throw Error("Still under review");
+    }
     db.transaction(() => {
       if (
         db
@@ -246,12 +307,12 @@ export function support(db: Database, inbox: string, reviewer: string, mail: Mai
       )
         throw Error("Finish pending operations first");
       const updated = db.run(
-        "UPDATE tickets SET human=0,replies=0,cutoff=? WHERE thread=? AND human=1",
+        "UPDATE tickets SET human=0,replies=0,topic='',cutoff=? WHERE thread=? AND human!=0",
         [Date.now(), thread],
       );
       if (!updated.changes) throw Error("No handoff");
       db.run("UPDATE jobs SET step='skipped' WHERE thread=? AND step='queued'", [thread]);
     })();
   }
-  return { enqueue, tick, resume };
+  return { enqueue, tick, resume, releaseReviewed };
 }

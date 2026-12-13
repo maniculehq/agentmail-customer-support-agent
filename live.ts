@@ -34,7 +34,7 @@ if (command === "resume" && thread) {
       )
       .all(),
   );
-  console.table(db.query("SELECT thread,replies FROM tickets WHERE human=1").all());
+  console.table(db.query("SELECT thread,replies FROM tickets WHERE human!=0").all());
 } else if (!command || command === "worker") {
   if (!command)
     Bun.serve({
@@ -43,7 +43,12 @@ if (command === "resume" && thread) {
       fetch: receiver(env.AGENTMAIL_WEBHOOK_SECRET, agent.enqueue),
     });
   console.log(command ? "Worker started" : "Listening on localhost " + env.PORT);
+  let nextReview = 0;
   while (true) {
+    if (Date.now() >= nextReview) {
+      await agent.releaseReviewed();
+      nextReview = Date.now() + 5000;
+    }
     if (!(await agent.tick())) await Bun.sleep(500);
   }
 } else {

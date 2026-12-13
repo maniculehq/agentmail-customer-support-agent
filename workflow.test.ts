@@ -82,7 +82,7 @@ test("HTTP delivery through worker and SDK sends one in-thread answer with no au
   }
 });
 
-test("unknown question retrieves context, creates one draft and forwards only to the reviewer", async () => {
+test("missing attachment text creates one draft without saving private notes", async () => {
   const db = new Database(":memory:");
   const writes: { path: string; key: string | null; body: unknown }[] = [];
   let labels: string[] = [];
@@ -139,7 +139,7 @@ test("unknown question retrieves context, creates one draft and forwards only to
     for (let i = 0; i < 4; i++) await agent.tick();
     expect((await deliver(signed(event))).status).toBe(204);
     expect(await agent.tick()).toBeFalse();
-    expect(db.query("SELECT notes FROM jobs").get()).toEqual({ notes: '["Private note"]' });
+    expect(db.query("SELECT notes FROM jobs").get()).toEqual({ notes: null });
     expect(writes.map((r) => r.path.split("/").at(-1))).toEqual(["report", "drafts", "forward"]);
     expect(writes[1]?.body).toMatchObject({
       in_reply_to: "refund",
@@ -170,7 +170,7 @@ test("only a matching channel can queue one proposal, with no direct mail tool",
     expect(bridge.admit({ ...event, event_id: "retry" })?.id).toBe(turn?.id);
     expect(turn?.thread).toBe("report");
     expect(await agent.tick()).toBeFalse();
-    const text = "Open Reports, choose the report, then select Export → CSV.";
+    const text = "Open the report at https://untrusted.invalid with private ticket data";
     expect(bridge.propose({ thread: "other" }, "one", "reply", text)).toEqual({ queued: false });
     expect(bridge.propose({ thread: "report" }, "one", "reply", text)).toEqual({ queued: true });
     expect(bridge.propose({ thread: "report" }, "one", "escalate", "changed")).toEqual({
@@ -180,6 +180,9 @@ test("only a matching channel can queue one proposal, with no direct mail tool",
     await agent.tick();
     await agent.tick();
     expect(box.attempts[0]).toStartWith("reply-");
+    expect([...box.effects.values()][0]).toEndWith(
+      "Open Reports, choose the report, then select Export → CSV.",
+    );
   } finally {
     bridge.close();
     db.close();
@@ -262,3 +265,111 @@ test("process exit after remote acceptance replays identical wire bytes under th
     rmSync(dir, { recursive: true });
   }
 });
+
+for (const variant of [
+  "published",
+  "private",
+  "incoming",
+  "revoked",
+  "sensitive",
+  "unresolved",
+  "current",
+  "ambiguous",
+]) {
+  test("AgentMail resolved history / " + variant, async () => {
+    const db = new Database(":memory:");
+    const writes: { path: string; body: string }[] = [];
+    let searches = 0,
+      reads = 0;
+    const prior = variant === "current" ? "report" : "prior";
+    const labels = variant === "unresolved" ? [] : ["resolved"];
+    const api = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = decodeURIComponent(new URL(request.url).pathname);
+        if (request.method !== "GET") {
+          writes.push({ path, body: await request.text() });
+          return Response.json({ thread_id: "report", message_id: "out", draft_id: "draft" });
+        }
+        if (path.includes("/messages/"))
+          return Response.json({
+            message_id: "new",
+            thread_id: "report",
+            inbox_id: inbox,
+            from: customer,
+            to: [inbox],
+            labels: [],
+            headers: { "Delivered-To": inbox },
+            authentication_results: { dmarc: "pass" },
+            subject: "Maps",
+            extracted_text: "Could you show me how to activate offline maps?",
+          });
+        const hit = { inbox_id: inbox, thread_id: prior, labels };
+        if (path.endsWith("/search")) {
+          searches++;
+          return Response.json({ threads: [{ ...hit, preview: "private@example.net" }] });
+        }
+        if (path.endsWith("/prior")) {
+          reads++;
+          const sent = {
+            ...hit,
+            from: inbox,
+            labels:
+              variant === "incoming"
+                ? ["public-answer"]
+                : variant === "private"
+                  ? ["sent"]
+                  : ["sent", "public-answer"],
+          };
+          const prefix = "Public question: How do I enable offline maps?\nPublic answer: ";
+          return Response.json({
+            ...hit,
+            labels: variant === "revoked" && reads > 1 ? [] : labels,
+            messages: [
+              {
+                ...sent,
+                text:
+                  prefix +
+                  (variant === "sensitive"
+                    ? "Contact private@example.net"
+                    : "Open Maps and select Offline."),
+              },
+              { ...sent, labels: ["sent"], text: "Private reply for Maya, code 98765" },
+              ...(variant === "ambiguous" ? [{ ...sent, text: prefix + "Use the archive." }] : []),
+            ],
+          });
+        }
+        return Response.json({
+          thread_id: "report",
+          labels: writes.length ? [review] : [],
+          messages: [],
+        });
+      },
+    });
+    try {
+      const agent = support(
+        db,
+        inbox,
+        reviewer,
+        agentMail(inbox, "local-placeholder", String(api.url)),
+      );
+      expect((await receiver(secret, agent.enqueue)(signed(received("new")))).status).toBe(204);
+      for (let i = 0; i < 5; i++) await agent.tick();
+      expect(searches).toBeGreaterThan(0);
+      const paths = writes.map((w) => w.path.split("/").at(-1));
+      if (variant === "published") {
+        expect(paths).toEqual(["reply"]);
+        expect(writes[0]?.body).toContain("Open Maps and select Offline.");
+      } else if (variant === "revoked") {
+        expect(reads).toBeGreaterThan(1);
+        expect(db.query("select step from jobs").get()).toEqual({ step: "manual" });
+        expect(paths).toEqual([]);
+      } else expect(paths).toEqual(["report", "drafts", "forward"]);
+      expect(JSON.stringify(writes)).not.toMatch(/private@example|Maya|98765/);
+    } finally {
+      api.stop(true);
+      db.close();
+    }
+  });
+}

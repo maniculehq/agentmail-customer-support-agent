@@ -55,6 +55,16 @@ export function mailbox() {
     authenticationResults: { dmarc: "pass" },
   };
   const mail: Mail = {
+    clear: async () => true,
+    history: async () => [
+      {
+        question: "Why is my export empty?",
+        answer: "Clear the date filter and export again. A CSV includes only visible rows.",
+        source: "Resolved ticket",
+        topic: "export",
+        aliases: [],
+      },
+    ],
     get: async (mid) => ({ ...message, messageId: mid }),
     labels: async (thread) => (owned.has(thread) ? [review] : []),
     reply: async (mid, to, text, key) => {

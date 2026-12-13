@@ -303,3 +303,111 @@ test("reviewer complaint prevents forwarding after draft creation", async () => 
   expect(s.db.query("SELECT step FROM jobs").get()).toEqual({ step: "manual" });
   expect(s.attempts.map((k) => k.split("-")[0])).toEqual(["label", "draft"]);
 });
+
+test("unrelated subject, paraphrase and source link use the Markdown answer", async () => {
+  const s = setup();
+  s.message.subject = "Getting started";
+  s.message.extractedText = "Could you tell me how to set up my webhook?";
+  await s.deliver(signed(received("question")));
+  await s.drain();
+  expect([...s.effects.values()]).toEqual([
+    "Reply to rae@example.org on question · Open Webhooks in the Console, add your HTTPS endpoint and choose which events to receive.\n\nhttps://docs.agentmail.to/webhooks",
+  ]);
+});
+
+test("a follow-up uses the prior topic across restart", async () => {
+  const s = setup();
+  s.message.extractedText = "Could you please turn on my email alerts?";
+  await s.deliver(signed(received("first")));
+  await s.drain();
+  expect([...s.effects.values()][0]).toContain("enable Email");
+  s.restart();
+  s.message.extractedText = "What about turning them off?";
+  await s.deliver(signed(received("second")));
+  await s.drain();
+  expect([...s.effects.values()][1]).toContain("disable Email");
+});
+
+test("a question in extracted attachment text can be answered", async () => {
+  const s = setup();
+  s.message.extractedText = "Please see attached.";
+  Object.assign(s.message, { attachments: [{ attachmentId: "file" }] });
+  s.mail.files = async () => ["Where can I enable email alerts?"];
+  await s.deliver(signed(received("file")));
+  await s.drain();
+  expect([...s.effects.values()][0]).toContain("enable Email");
+});
+
+test("a second high-risk attachment vetoes the first match", async () => {
+  const s = setup();
+  s.message.extractedText = "See attached";
+  Object.assign(s.message, { attachments: [{ attachmentId: "a" }, { attachmentId: "b" }] });
+  s.mail.files = async () => ["Where can I enable email alerts?", "Refund my invoice"];
+  await s.deliver(signed(received("files")));
+  await s.drain();
+  expect(s.attempts.map((k) => k.split("-")[0])).toEqual(["label", "draft", "notify"]);
+});
+
+for (const [subject, question] of [
+  ["Billing dispute", "How do I enable email alerts?"],
+  ["Frustrated", "Where can I set up webhooks?"],
+  ["Email", "Can I enable email alerts on a satellite?"],
+  ["Help", "Please change my account"],
+  ["Settings", "Enable email alerts and refund my payment"],
+  ["Help", "What about turning them off?"],
+]) {
+  test("human review for " + subject + " / " + question, async () => {
+    const s = setup();
+    s.message.subject = subject!;
+    s.message.extractedText = question!;
+    await s.deliver(signed(received("question")));
+    await s.drain();
+    expect(s.attempts.map((k) => k.split("-")[0])).toEqual(["label", "draft", "notify"]);
+  });
+}
+
+test("release waits for draft disposal, skips backlog and starts a fresh budget", async () => {
+  const s = setup();
+  for (const id of ["first", "second", "third"]) await s.deliver(signed(received(id)));
+  await s.drain();
+  expect(s.attempts).toHaveLength(5);
+  s.owned.clear();
+  s.mail.clear = async () => false;
+  await s.agent.releaseReviewed();
+  expect(s.db.query("SELECT human FROM tickets").get()).toEqual({ human: 2 });
+  await s.deliver(signed(received("backlog")));
+  s.mail.clear = async () => true;
+  await s.agent.releaseReviewed();
+  expect(s.db.query("SELECT human,replies FROM tickets").get()).toEqual({ human: 0, replies: 0 });
+  await Bun.sleep(5);
+  await s.deliver(signed(received("fresh")));
+  await s.drain();
+  expect(s.attempts).toHaveLength(6);
+  expect([...s.effects.values()].at(-1)).toContain("on fresh");
+});
+
+test("label removal cannot release an ambiguous send", async () => {
+  const s = setup();
+  await s.deliver(signed(received("one")));
+  await s.agent.tick();
+  s.owned.add("report");
+  await s.agent.tick();
+  s.owned.clear();
+  await s.agent.releaseReviewed();
+  expect(s.db.query("SELECT human FROM tickets").get()).toEqual({ human: 1 });
+});
+
+test("an externally owned thread resumes only after a verified release", async () => {
+  const s = setup();
+  s.owned.add("report");
+  await s.deliver(signed(received("held")));
+  await s.drain();
+  expect(s.db.query("SELECT human FROM tickets").get()).toEqual({ human: 2 });
+  expect(s.attempts).toHaveLength(0);
+  s.owned.clear();
+  await s.agent.releaseReviewed();
+  await Bun.sleep(5);
+  await s.deliver(signed(received("new")));
+  await s.drain();
+  expect(s.attempts[0]).toStartWith("reply-");
+});

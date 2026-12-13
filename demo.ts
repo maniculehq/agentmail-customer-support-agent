@@ -8,8 +8,8 @@ const db = new Database(":memory:");
 const agent = support(db, inbox, reviewer, box.mail);
 const deliver = receiver(secret, agent.enqueue);
 const questions = [
-  "How do I export a report?",
-  "Why is my export empty?",
+  "Could you show me how to download my reports?",
+  "Why is it blank?",
   "Can you refund my subscription?",
   "Is someone there?",
 ];
